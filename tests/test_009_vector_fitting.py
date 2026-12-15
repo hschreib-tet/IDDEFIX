@@ -103,28 +103,93 @@ def test_iterative_fit_stops_at_required_order():
 
 
 @pytest.mark.parametrize("plane", ["longitudinal", "transverse"])
-def test_framework_resonators_impedance_and_wake(plane):
+def test_framework_single_impedance(plane):
     impedance = IMPEDANCE[plane](FREQUENCIES, RESONATORS)
 
     vf = VectorFitting(FREQUENCIES, impedance, N_resonators=3, plane=plane)
-    parameters = vf.run_vector_fitting(direct_term=False, verbose=False)
+    fit = vf.run_vector_fitting(direct_term=False, verbose=False)
+    parameters, mismatch = vf.get_resonator_parameters(display=False)
 
+    assert fit is vf.fit and fit.poles.size == 6
     np.testing.assert_allclose(parameters, RESONATORS, rtol=1e-9)
-    assert np.max(vf.residue_mismatch) < 1e-9
+    assert np.max(mismatch) < 1e-9
     np.testing.assert_allclose(vf.get_impedance(), impedance, atol=1e-8)
+    np.testing.assert_allclose(fit.fitted_response, impedance, atol=1e-8)
     expected = WAKE[plane](TIMES, RESONATORS)
     np.testing.assert_allclose(
         vf.get_wake(TIMES), expected, atol=1e-9 * np.max(np.abs(expected))
     )
 
 
+def test_framework_both_planes_share_poles():
+    # Transverse impedances orders of magnitude larger than the
+    # longitudinal one: the per-column scaling must keep all exact.
+    transverse = (
+        1e4 * SECOND_RESONATORS * np.tile([1, 0, 0], 3)
+        + np.tile([0, 1, 1], 3) * SECOND_RESONATORS
+    )
+    planes = ["longitudinal", "transverse", "transverse"]
+    sets = [RESONATORS, transverse, transverse * np.tile([2, 1, 1], 3)]
+    impedance = np.column_stack(
+        [IMPEDANCE[p](FREQUENCIES, s) for p, s in zip(planes, sets)]
+    )
+
+    vf = VectorFitting(FREQUENCIES, impedance, N_resonators=3, plane=planes)
+    vf.run_vector_fitting(direct_term=False, verbose=False)
+    parameters, mismatch = vf.get_resonator_parameters(display=False)
+
+    assert parameters.shape == (3, 9) and mismatch.shape == (3, 3)
+    for row, expected in zip(parameters, sets):
+        np.testing.assert_allclose(row, expected, rtol=1e-8)
+    np.testing.assert_allclose(vf.get_impedance(), impedance, rtol=0, atol=1e-6)
+    wakes = vf.get_wake(TIMES)
+    for column, plane, expected in zip(wakes.T, planes, sets):
+        reference = WAKE[plane](TIMES, expected)
+        np.testing.assert_allclose(
+            column, reference, atol=1e-8 * np.max(np.abs(reference))
+        )
+
+
 def test_framework_iterative_and_display(capsys):
     impedance = IMPEDANCE["transverse"](FREQUENCIES, RESONATORS)
 
     vf = VectorFitting(FREQUENCIES, impedance, plane="transverse")
-    vf.run_iterative_vector_fitting(16, 1e-8, direct_term=False, verbose=True)
+    vf.run_iterative_vector_fitting(16, 1e-8, direct_term=False, verbose=False)
+    vf.get_resonator_parameters()
 
-    assert vf.N_resonators == 3
+    assert vf.fit.poles.size == 6
     assert "Residue mismatch" in capsys.readouterr().out
     with pytest.raises(ValueError, match="plane"):
         VectorFitting(FREQUENCIES, impedance, plane="vertical")
+    with pytest.raises(ValueError, match="plane"):
+        VectorFitting(FREQUENCIES, impedance, plane=["transverse"] * 2)
+
+
+def test_polynomial_terms_per_response():
+    planes = ["longitudinal", "transverse"]
+    direct, inductance = 50.0, 2e-8  # longitudinal: Z += 50 Ohm + j omega L
+    impedance = np.column_stack(
+        [
+            IMPEDANCE["longitudinal"](FREQUENCIES, RESONATORS)
+            + direct
+            + 2j * np.pi * FREQUENCIES * inductance,
+            IMPEDANCE["transverse"](FREQUENCIES, SECOND_RESONATORS),
+        ]
+    )
+
+    vf = VectorFitting(FREQUENCIES, impedance, N_resonators=3, plane=planes)
+    fit = vf.run_vector_fitting(
+        direct_term=[True, False],
+        proportional_term=[True, False],
+        enforce_stability=True,
+        verbose=False,
+    )
+
+    np.testing.assert_allclose(fit.direct_term, [direct, 0], rtol=1e-8)
+    np.testing.assert_allclose(fit.proportional_term, [inductance, 0], rtol=1e-8)
+    parameters, _ = vf.get_resonator_parameters(display=False)
+    np.testing.assert_allclose(parameters[0], RESONATORS, rtol=1e-8)
+    np.testing.assert_allclose(parameters[1], SECOND_RESONATORS, rtol=1e-8)
+
+    own = vf.run_vector_fitting(poles=fit.poles, n_iterations=0, verbose=False)
+    np.testing.assert_array_equal(own.poles, fit.poles)

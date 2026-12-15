@@ -66,8 +66,9 @@ def vector_fit(
         Number of pole relocations. ``0`` only fits residues.
     weights : array_like, optional
         Non-negative weights, shape ``(frequencies,)`` or like ``response``.
-    direct_term, proportional_term : bool
-        Fit the constant term ``d`` and the term ``e * s``.
+    direct_term, proportional_term : bool or sequence of bool
+        Fit the constant term ``d`` and the term ``e * s``, for all
+        responses or one switch per response.
     enforce_stability : bool
         Mirror poles with a positive real part into the left half-plane.
 
@@ -83,22 +84,29 @@ def vector_fit(
     weights = np.broadcast_to(
         np.asarray(weights, dtype=float).reshape(s.size, -1), data.shape
     )
-    polynomial = [np.ones_like(s)] * direct_term + [s] * proportional_term
+    # Polynomial columns [1, s] and which of them each response uses.
+    polynomial = np.column_stack([np.ones_like(s), s])
+    switches = np.column_stack(
+        [
+            np.broadcast_to(direct_term, data.shape[1]),
+            np.broadcast_to(proportional_term, data.shape[1]),
+        ]
+    ).astype(bool)
 
     poles = _canonical(poles)
     rms_errors = []
     for iteration in range(n_iterations + 1):
         if iteration:
-            poles = _relocate(s, data, weights, poles, polynomial)
+            poles = _relocate(s, data, weights, poles, polynomial, switches)
             if enforce_stability:
                 poles = np.where(poles.real > 0, -poles.conj(), poles)
             poles = _canonical(poles)
-        residues, terms, fitted = _residues(s, data, weights, poles, polynomial)
+        residues, terms, fitted = _residues(
+            s, data, weights, poles, polynomial, switches
+        )
         rms_errors.append(float(np.sqrt(np.mean(np.abs(fitted - data) ** 2))))
 
-    zeros = np.zeros(data.shape[1])
-    d = terms[:, 0] if direct_term else zeros
-    e = terms[:, -1] if proportional_term else zeros
+    d, e = terms.T
     if single_response:
         residues, d, e, fitted = residues[0], d[0], e[0], fitted[:, 0]
     return VectorFitResult(poles, residues, d, e, fitted, rms_errors)
@@ -125,18 +133,18 @@ def _basis(s, poles):
     return np.hstack([1 / (s[:, None] - poles[:n_real]), pairs.reshape(s.size, -1)])
 
 
-def _relocate(s, data, weights, poles, polynomial):
+def _relocate(s, data, weights, poles, polynomial, switches):
     """One relaxed pole relocation [2]: the new poles are the zeros of the
     weighting function sigma(s) = d~ + sum c~_n basis_n(s)."""
     basis = _basis(s, poles)
-    numerator = np.column_stack([basis, *polynomial])
     sigma = np.column_stack([basis, np.ones_like(s)])
-    n_numerator = numerator.shape[1]
 
     # Fast QR [3]: eliminate each response's own unknowns and keep only
     # the equations for the shared sigma coefficients.
     rows = []
-    for values, weight in zip(data.T, weights.T):
+    for values, weight, switch in zip(data.T, weights.T, switches):
+        numerator = np.column_stack([basis, polynomial[:, switch]])
+        n_numerator = numerator.shape[1]
         block = np.hstack(
             [weight[:, None] * numerator, -(weight * values)[:, None] * sigma]
         )
@@ -165,21 +173,22 @@ def _relocate(s, data, weights, poles, polynomial):
     return np.linalg.eigvals(state - np.outer(b, coefficients) / sigma_direct)
 
 
-def _residues(s, data, weights, poles, polynomial):
-    """Least-squares residues and polynomial terms for fixed poles."""
-    basis = np.column_stack([_basis(s, poles), *polynomial])
-    coefficients = np.array(
-        [
-            _lstsq(_real(w[:, None] * basis), _real(w * values))
-            for values, w in zip(data.T, weights.T)
-        ]
-    )
+def _residues(s, data, weights, poles, polynomial, switches):
+    """Least-squares residues and polynomial terms ``(d, e)`` for fixed
+    poles; switched-off terms are zero."""
+    basis = _basis(s, poles)
+    c = np.zeros((data.shape[1], poles.size))
+    terms = np.zeros((data.shape[1], 2))
+    for m, (values, w, switch) in enumerate(zip(data.T, weights.T, switches)):
+        matrix = np.column_stack([basis, polynomial[:, switch]])
+        solution = _lstsq(_real(w[:, None] * matrix), _real(w * values))
+        c[m], terms[m, switch] = solution[: poles.size], solution[poles.size :]
+
     n_real = np.count_nonzero(poles.imag == 0)
-    c = coefficients[:, : poles.size]
     residues = c.astype(complex)
     residues[:, n_real::2] = c[:, n_real::2] + 1j * c[:, n_real + 1 :: 2]
     residues[:, n_real + 1 :: 2] = residues[:, n_real::2].conj()
-    return residues, coefficients[:, poles.size :], basis @ coefficients.T
+    return residues, terms, basis @ c.T + polynomial @ terms.T
 
 
 def _real(values):

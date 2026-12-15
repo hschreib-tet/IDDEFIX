@@ -293,7 +293,8 @@ class VectorFitting:
             parameters.append(rows.ravel())
             mismatch.append(row_mismatch)
             if display:
-                print(f"\nImpedance {index} ({self.planes[index]})")
+                if len(self.planes) > 1:
+                    print(f"\nImpedance {index} ({self.planes[index]})")
                 display_resonator_table(
                     [(f"{Rs:.6g}", f"{Q:.6g}", f"{fr:.3e}") for Rs, Q, fr in rows],
                     to_markdown=to_markdown,

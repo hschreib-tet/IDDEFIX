@@ -6,6 +6,7 @@ from . import (
     solvers,
     uncertainties,
     utils,
+    vectorFitting,
 )
 from ._version import __version__
 from .framework import EvolutionaryAlgorithm
@@ -21,3 +22,4 @@ from .utils import (
     gaussian_bunch,
     gaussian_bunch_spectrum,
 )
+from .vectorFitting import VectorFitting, iterative_vector_fit, vector_fit

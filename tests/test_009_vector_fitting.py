@@ -106,8 +106,10 @@ def test_iterative_fit_stops_at_required_order():
 def test_framework_single_impedance(plane):
     impedance = IMPEDANCE[plane](FREQUENCIES, RESONATORS)
 
-    vf = VectorFitting(FREQUENCIES, impedance, N_resonators=3, plane=plane)
-    fit = vf.run_vector_fitting(direct_term=False, verbose=False)
+    vf = VectorFitting(
+        FREQUENCIES, impedance, plane=plane, direct_term=False, N_resonators=3
+    )
+    fit = vf.run_vector_fitting(verbose=False)
     parameters, mismatch = vf.get_resonator_parameters(display=False)
 
     assert fit is vf.fit and fit.poles.size == 6
@@ -134,8 +136,8 @@ def test_framework_both_planes_share_poles():
         [IMPEDANCE[p](FREQUENCIES, s) for p, s in zip(planes, sets)]
     )
 
-    vf = VectorFitting(FREQUENCIES, impedance, N_resonators=3, plane=planes)
-    vf.run_vector_fitting(direct_term=False, verbose=False)
+    vf = VectorFitting(FREQUENCIES, impedance, plane=planes, direct_term=False)
+    vf.run_vector_fitting(n_poles=6, verbose=False)
     parameters, mismatch = vf.get_resonator_parameters(display=False)
 
     assert parameters.shape == (3, 9) and mismatch.shape == (3, 3)
@@ -153,8 +155,8 @@ def test_framework_both_planes_share_poles():
 def test_framework_iterative_and_display(capsys):
     impedance = IMPEDANCE["transverse"](FREQUENCIES, RESONATORS)
 
-    vf = VectorFitting(FREQUENCIES, impedance, plane="transverse")
-    vf.run_iterative_vector_fitting(16, 1e-8, direct_term=False, verbose=False)
+    vf = VectorFitting(FREQUENCIES, impedance, plane="transverse", direct_term=False)
+    vf.run_iterative_vector_fitting(max_poles=16, error_limit=1e-8, verbose=False)
     vf.get_resonator_parameters()
 
     assert vf.fit.poles.size == 6
@@ -177,13 +179,14 @@ def test_polynomial_terms_per_response():
         ]
     )
 
-    vf = VectorFitting(FREQUENCIES, impedance, N_resonators=3, plane=planes)
-    fit = vf.run_vector_fitting(
+    vf = VectorFitting(
+        FREQUENCIES,
+        impedance,
+        plane=planes,
         direct_term=[True, False],
         proportional_term=[True, False],
-        enforce_stability=True,
-        verbose=False,
     )
+    fit = vf.run_vector_fitting(n_poles=6, verbose=False)
 
     np.testing.assert_allclose(fit.direct_term, [direct, 0], rtol=1e-8)
     np.testing.assert_allclose(fit.proportional_term, [inductance, 0], rtol=1e-8)
@@ -193,3 +196,10 @@ def test_polynomial_terms_per_response():
 
     own = vf.run_vector_fitting(poles=fit.poles, n_iterations=0, verbose=False)
     np.testing.assert_array_equal(own.poles, fit.poles)
+
+    # Model assumptions are attributes and can be changed between runs.
+    vf.direct_term = vf.proportional_term = False
+    refit = vf.run_vector_fitting(n_poles=6, verbose=False)
+    assert np.all(refit.direct_term == 0) and np.all(refit.proportional_term == 0)
+    with pytest.raises(ValueError, match="N_resonators"):
+        vf.run_vector_fitting()

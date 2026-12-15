@@ -21,6 +21,10 @@ class VectorFitting:
     their own residues. The result is the pole-residue model in ``fit``;
     :meth:`get_resonator_parameters` converts it to resonators on request.
 
+    The constructor takes the data and the model assumptions; the
+    ``run_*`` methods take the fitting settings. Model assumptions are
+    stored as attributes and can be changed before the next run.
+
     Parameters
     ----------
     x_data : array_like
@@ -29,32 +33,53 @@ class VectorFitting:
         Complex impedance(s) [Ohm or Ohm/m], shape ``(frequencies,)`` or
         ``(frequencies, impedances)``, convention of
         :mod:`iddefix.resonatorFormulas`.
-    N_resonators : int, optional
-        Default number of poles is ``2 * N_resonators``.
     plane : str or sequence of str
-        ``"longitudinal"`` or ``"transverse"``, for all columns or one per
-        column. A transverse impedance is ``1j`` times the transform of its
-        wake; this factor is removed before fitting.
+        ``"longitudinal"`` or ``"transverse"``, for all impedances or one
+        per impedance. A transverse impedance is ``1j`` times the transform
+        of its wake; this factor is removed before fitting.
+    direct_term : bool or sequence of bool
+        Include a constant term ``d``, for all impedances or one switch per
+        impedance. In the transverse plane it gives ``Z = 1j * d``.
+    proportional_term : bool or sequence of bool
+        Include a term ``e * s`` (``s = 2j pi f``), as ``direct_term``. In
+        the transverse plane it gives ``Z = -2 pi f * e``.
+    enforce_stability : bool
+        Keep all poles in the left half-plane (decaying wakes).
+    N_resonators : int, optional
+        Only sets the default number of poles, ``2 * N_resonators``.
 
     Notes
     -----
-    Each column is divided by its peak ``|Z|`` before fitting, so all
-    impedances count equally whatever their units; ``fit.rms_errors`` are
-    therefore relative to the peaks. All other results are in impedance
-    units.
+    Each impedance is divided by its peak ``|Z|`` before fitting, so all
+    count equally whatever their units; ``fit.rms_errors`` are therefore
+    relative to the peaks. All other results are in impedance units.
 
     Examples
     --------
-    >>> vf = VectorFitting(f, np.column_stack([Zl, Zt]), N_resonators=3,
-    ...                    plane=["longitudinal", "transverse"])
-    >>> fit = vf.run_vector_fitting()
+    >>> vf = VectorFitting(f, np.column_stack([Zl, Zt]),
+    ...                    plane=["longitudinal", "transverse"],
+    ...                    direct_term=[True, False])
+    >>> fit = vf.run_vector_fitting(n_poles=6)
+    >>> fit = vf.run_iterative_vector_fitting(max_poles=30, error_limit=1e-3)
     >>> parameters, mismatch = vf.get_resonator_parameters()
     >>> vf.get_impedance(f_new), vf.get_wake(t)
     """
 
-    def __init__(self, x_data, y_data, N_resonators=None, plane="longitudinal"):
+    def __init__(
+        self,
+        x_data,
+        y_data,
+        plane="longitudinal",
+        direct_term=True,
+        proportional_term=False,
+        enforce_stability=True,
+        N_resonators=None,
+    ):
         self.x_data = self.frequency_data = np.asarray(x_data, dtype=float)
         self.y_data = self.impedance_data = np.asarray(y_data, dtype=complex)
+        self.direct_term = direct_term
+        self.proportional_term = proportional_term
+        self.enforce_stability = enforce_stability
         self.N_resonators = N_resonators
 
         n_columns = 1 if self.impedance_data.ndim == 1 else self.impedance_data.shape[1]
@@ -74,7 +99,13 @@ class VectorFitting:
         self.errors = None
 
     def run_vector_fitting(
-        self, n_poles=None, poles=None, spacing="linear", verbose=True, **options
+        self,
+        n_poles=None,
+        poles=None,
+        n_iterations=10,
+        weights=None,
+        spacing="linear",
+        verbose=True,
     ):
         """Fit with a fixed number of poles.
 
@@ -84,13 +115,14 @@ class VectorFitting:
             Number of generated starting poles; default ``2 * N_resonators``.
         poles : array_like, optional
             Own starting poles [rad/s] instead of generated ones.
+        n_iterations : int
+            Number of pole relocations.
+        weights : array_like, optional
+            Fitting weights, shape ``(frequencies,)`` or like ``y_data``.
         spacing : {"linear", "log"}
             Spacing of generated starting poles.
-        **options
-            Passed to :func:`~iddefix.vectorFitting.core.vector_fit`:
-            ``n_iterations``, ``weights``, ``enforce_stability``, and
-            ``direct_term`` / ``proportional_term`` (one bool, or one per
-            impedance column).
+        verbose : bool
+            Print the number of poles and the final error.
 
         Returns
         -------
@@ -103,24 +135,90 @@ class VectorFitting:
                     raise ValueError("Give poles, n_poles or N_resonators.")
                 n_poles = 2 * self.N_resonators
             poles = starting_poles(self.frequency_data, n_poles, spacing)
-        fit = vector_fit(self.frequency_data, self._normalized_data(), poles, **options)
+        fit = vector_fit(
+            self.frequency_data,
+            self._normalized_data(),
+            poles,
+            n_iterations=n_iterations,
+            weights=weights,
+            **self._model(),
+        )
         return self._store(fit, verbose)
 
     def run_iterative_vector_fitting(
-        self, max_poles, error_limit, verbose=True, **options
+        self,
+        max_poles,
+        error_limit,
+        min_poles=2,
+        pole_step=2,
+        initial_poles=(),
+        n_iterations=10,
+        error_kind="global",
+        error_floor=1e-3,
+        weight_exponent=0.0,
+        weight_floor=1e-3,
+        spacing="linear",
+        verbose=True,
     ):
-        """Add poles until the error is below ``error_limit``; see
-        :func:`iddefix.vectorFitting.routines.iterative_vector_fit` for
-        ``options``. Errors per pole count are kept in ``errors``."""
+        """Add poles until the error is below ``error_limit``.
+
+        Parameters
+        ----------
+        max_poles : int
+            Largest number of poles to try.
+        error_limit : float
+            Stop at the first fit with an error below this value.
+        min_poles, pole_step : int
+            First number of poles and increment.
+        initial_poles : array_like
+            Poles [rad/s] (full conjugate pairs) included in every start.
+        n_iterations : int
+            Number of pole relocations per fit.
+        error_kind : {"global", "local"}
+            ``|fit - Z| / max|Z|`` or ``|fit - Z| / max(|Z|, error_floor *
+            max|Z|)``, largest value over all samples and impedances.
+        error_floor : float
+            Relative floor of the local error.
+        weight_exponent, weight_floor : float
+            Weights ``max(|Z| / max|Z|, weight_floor) ** -weight_exponent``;
+            ``weight_exponent > 0`` emphasizes small values.
+        spacing : {"linear", "log"}
+            Spacing of generated starting poles.
+        verbose : bool
+            Print the error for each number of poles.
+
+        Returns
+        -------
+        VectorFitResult
+            The selected fit, also stored in ``fit``. The errors per number
+            of poles are kept in ``errors``.
+        """
         fit, self.errors = iterative_vector_fit(
             self.frequency_data,
             self._normalized_data(),
             max_poles,
             error_limit,
+            min_poles=min_poles,
+            pole_step=pole_step,
+            initial_poles=initial_poles,
+            error_kind=error_kind,
+            error_floor=error_floor,
+            weight_exponent=weight_exponent,
+            weight_floor=weight_floor,
+            spacing=spacing,
             verbose=verbose,
-            **options,
+            n_iterations=n_iterations,
+            **self._model(),
         )
         return self._store(fit, verbose)
+
+    def _model(self):
+        """Model assumptions as keyword arguments of the core fit."""
+        return dict(
+            direct_term=self.direct_term,
+            proportional_term=self.proportional_term,
+            enforce_stability=self.enforce_stability,
+        )
 
     def _normalized_data(self):
         """Transform of a real wake, scaled to unit peak per column."""
